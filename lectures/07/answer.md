@@ -83,11 +83,105 @@
 
 <!-- 基礎・実装・発展1・発展2の順に進め、できたところまで書いて提出します。 -->
 
-- どこまで進んだか：基礎 / 実装 / 発展1 / 発展2
-- やったこと：
-- 基礎の記録（動作・公開範囲・構成・月額試算。実装・発展1・発展2 は下の欄に書きます）：
+- どこまで進んだか：基礎
+- やったこと：演習のログから動作を表にまとめ、`cognito.tf`・`api_gateway.tf`・`frontend_hosting.tf` を読んで公開範囲を確かめた。`terraform state list` で役割とリソースを対応させ、Bedrock の料金ページなどで単価を調べて月額を試算した
+- 基礎の記録（動作・公開範囲・構成・月額試算。実装・発展1・発展2 は下の欄に書きます）：下の「基礎 の記録」に書きました
 - AI ツールを使った箇所と、自分で確かめた範囲：
-- 気づき・疑問：
+  - AI（Claude Code）が行ったこと
+    - 演習のログから、時刻・モデル・トークン数・実行時間を表にまとめた
+    - `cognito.tf`・`api_gateway.tf`・`frontend_hosting.tf` を読み、公開範囲と 401 の理由をまとめた
+    - `terraform state list` を実行し、役割とリソースの対応表を作った
+    - Nova Lite とほかのサービスの単価を AWS Price List API で調べ、月額を計算した
+    - 無料利用枠の条件を書いた（AI の知識による）
+  - 自分で確かめたこと
+    - 画面のログインと回答、ログイン前の `curl` の 401 は、演習で自分で実行して確かめた
+    - Bedrock の料金ページをブラウザで開き、Nova Lite の単価（オンデマンド：入力 0.06 USD・出力 0.24 USD、100 万トークンあたり）が AI の調べた値と一致することを確かめた
+  - まだ確かめていないこと
+    - 画面に Create Account のタブがないこと
+    - 表のトークン数・実行時間が、ログの値と合っていること
+    - 無料利用枠の条件
+
+### 基礎 の記録
+
+#### 動作
+
+演習の STEP 5 で送った 4 回の質問の Lambda ログ（時刻は UTC）。
+
+| 時刻                | モデル（Using model）    | 入力トークン | 出力トークン | 実行時間（Duration） | 備考                                      |
+| ------------------- | ------------------------ | ------------ | ------------ | -------------------- | ----------------------------------------- |
+| 2026-12-06 15:26:46 | us.amazon.nova-lite-v1:0 | 12           | 73           | 2654.35 ms           | 初回の起動あり（Init 331.20 ms）          |
+| 2026-12-06 15:35:19 | us.amazon.nova-lite-v1:0 | 96           | 37           | 2581.89 ms           | 初回の起動あり（Init 336.66 ms）          |
+| 2026-12-06 15:35:32 | us.amazon.nova-lite-v1:0 | 144          | 414          | 3029.60 ms           |                                           |
+| 2026-12-06 15:36:03 | us.amazon.nova-lite-v1:0 | 570          | 512          | 2808.04 ms           | `stopReason: "max_tokens"` で途中で切れた |
+
+- 4 回とも、自分のアカウントの Bedrock で応答した（`Switching to the shared Bedrock role` の行は出ていない）
+- 同じ会話で質問を続けると、入力トークンが 96 → 144 → 570 と増えた。それまでの会話も入力に含まれるため
+- メモリは 128 MB のうち、最大 90 MB を使った
+
+#### 公開範囲
+
+| 対象                     | 誰が使えるか                                                                                                                                    | 根拠                                                                                                                                                                         |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 画面の URL（CloudFront） | URL を知っていれば誰でも、画面のファイル（HTML・JS・CSS）を取得できる。国の制限はない。S3 のバケットは直接は読めず、CloudFront 経由でだけ読める | `frontend_hosting.tf`：`geo_restriction = "none"`、S3 は `public_access_block` で一般公開を禁止し、バケットポリシーでこの CloudFront からの `s3:GetObject` だけを許可（OAC） |
+| API（`POST /chat`）      | Cognito でログインした利用者（`allowed_emails` のアドレス）だけ。CORS 用の `OPTIONS` は認証なしだが、決まった応答を返すだけで Lambda は呼ばない | `api_gateway.tf`：`authorization = "COGNITO_USER_POOLS"`、`OPTIONS` は `authorization = "NONE"`・`type = "MOCK"`                                                             |
+| サインアップ             | 誰もできない。ユーザーは管理者が Terraform の `allowed_emails` から作る                                                                         | `cognito.tf`：`allow_admin_create_user_only = true`                                                                                                                          |
+
+- ログインしないとできないこと：チャットの送信。つまり Lambda と Bedrock を呼んで回答を得ること。画面は開けるが、ログイン画面から先には進めない
+- 演習で API が 401 を返した理由：`curl` で `Authorization` ヘッダー（Cognito のトークン）を付けずに呼んだため。API Gateway の Cognito オーソライザーが、Lambda を呼ぶ前に拒否した。そのため、この呼び出しは Lambda のログに出ない
+
+#### 構成
+
+`terraform state list` で、`data.` を除いたリソースは 36 個。
+
+| 役割               | AWS のサービス          | 主なリソース                                                                                                                                                                                                                                                                                                       |
+| ------------------ | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 画面の配信（CDN）  | CloudFront              | `aws_cloudfront_distribution.website`、`aws_cloudfront_origin_access_control.website`                                                                                                                                                                                                                              |
+| 画面ファイルの保存 | S3                      | `aws_s3_bucket.website`、`aws_s3_bucket_policy.website`、`aws_s3_bucket_public_access_block.website`、`aws_s3_bucket_cors_configuration.website`、`aws_s3_object.index_html`・`config_js`・`frontend[...]`（CSS・JS）                                                                                              |
+| 利用者の認証       | Cognito                 | `aws_cognito_user_pool.chatbot`、`aws_cognito_user_pool_client.chatbot`、`aws_cognito_user.allowed[0]`                                                                                                                                                                                                             |
+| API の入口         | API Gateway             | `aws_api_gateway_rest_api.chatbot`、`aws_api_gateway_resource.chat`、`aws_api_gateway_method.chat_post`、`aws_api_gateway_authorizer.cognito`、`aws_api_gateway_integration.chat_post`、`aws_api_gateway_deployment.chatbot`、`aws_api_gateway_stage.prod`、CORS 用の `options[...]`・`gateway_response.cors[...]` |
+| アプリの処理       | Lambda                  | `aws_lambda_function.chat`、`aws_lambda_permission.api_gateway`、`aws_iam_role.chat_lambda`                                                                                                                                                                                                                        |
+| 回答の生成         | Bedrock（呼び出す権限） | `aws_iam_role_policy.chat_lambda_bedrock`（`bedrock:InvokeModel` など）。モデル ID は Lambda の環境変数 `MODEL_ID`。Bedrock 自体は Terraform で作るリソースではない                                                                                                                                                |
+| ログ               | CloudWatch Logs         | `aws_cloudwatch_log_group.chat_lambda`（保存は 7 日）、`aws_iam_role_policy_attachment.chat_lambda_basic`（ログを書く権限）                                                                                                                                                                                        |
+
+#### 月額試算
+
+前提
+
+- 質問数：利用者 100 人 × 1 日 10 回 × 20 日 = 20,000 回／月
+- モデル：`us.amazon.nova-lite-v1:0`（`terraform output model_id` で確認）
+- 1 回あたりのトークン数：演習の 4 回の平均
+  - 入力：(12 + 96 + 144 + 570) ÷ 4 = 205.5 トークン
+  - 出力：(73 + 37 + 414 + 512) ÷ 4 = 259 トークン
+  - 注：会話を続けると、それまでの会話も入力に含まれるため、長い会話ほど入力トークンが増える（演習では 96 → 144 → 570）。出力は `maxTokens: 512` が上限
+- 単価（us-east-1、オンデマンド（Standard）、100 万トークンあたり、2026-12-07 に確認）
+  - 入力：0.06 USD、出力：0.24 USD
+  - 出典：Amazon Bedrock の料金ページ（https://aws.amazon.com/bedrock/pricing/）の Amazon Nova の表。AWS Price List API（usagetype `USE1-NovaLite-input-tokens`・`USE1-NovaLite-output-tokens`）の値とも一致した
+  - 参考：バッチ推論なら入力 0.03 USD、出力 0.12 USD と半額になる。ただし、チャットはすぐに応答を返す必要があるため、オンデマンドで計算した
+
+推論の月額
+= 20,000 回 ×（205.5 × 0.06 ÷ 1,000,000 ＋ 259 × 0.24 ÷ 1,000,000）USD
+= 20,000 × (0.00001233 ＋ 0.00006216)
+= 20,000 × 0.00007449
+≒ **1.49 USD／月**
+
+ほかのサービス（無料利用枠を引く前。単価は 2026-12-07 に AWS Price List API で確認、us-east-1）
+
+| サービス            | 前提                                                                                                              | 計算                                                                          | 月額（USD） |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ----------- |
+| Lambda              | 20,000 回、128 MB（0.125 GB）、課金時間の平均 2.936 秒（演習の Billed Duration の平均）                           | 20,000 × 2.936 × 0.125 = 7,340 GB 秒 × 0.0000166667 ＋ 20,000 × 0.20 ÷ 100 万 | ≒ 0.13      |
+| API Gateway（REST） | `POST /chat` 20,000 回                                                                                            | 20,000 × 3.50 ÷ 100 万                                                        | ≒ 0.07      |
+| CloudFront          | 画面の読み込み 100 人 × 20 日 = 2,000 回 × 約 1.1 MB（S3 の画面ファイルの合計。圧縮前） = 約 2.2 GB、日本への配信 | 2.2 × 0.114                                                                   | ≒ 0.25      |
+| S3                  | 画面ファイル 約 1.1 MB の保存                                                                                     | 0.0011 × 0.023                                                                | ≒ 0.00      |
+| CloudWatch Logs     | 1 回あたり約 2 KB のログ（演習の 4 回でロググループの保存量が約 8 KB）× 20,000 回 = 約 0.04 GB                    | 0.04 × 0.50                                                                   | ≒ 0.02      |
+
+- 合計の目安：推論 1.49 ＋ ほか 約 0.47 ≒ **約 2 USD／月**
+- 計算に入れていないもの：CloudFront のリクエスト料金（単価を確認できなかった。回数が少ないので小さい）、CORS の `OPTIONS` も API Gateway の回数に入る場合の増加分（最大で 2 倍の 0.14 USD）、Cognito、state 用の S3 バケット
+- 無料利用枠の条件（**未確認**。料金 API には載っていないため、AI の知識をもとに書いた）
+  - Lambda：毎月 100 万リクエストと 40 万 GB 秒まで無料（期限なし）
+  - CloudFront：毎月 1 TB の転送と 1,000 万リクエストまで無料（期限なし）
+  - CloudWatch Logs：毎月 5 GB の取り込みなどまで無料
+  - API Gateway：作成から 12 か月、毎月 100 万回まで無料（2025-07-15 より前に作ったアカウントの場合）。それ以降に作ったアカウントは、クレジット方式の無料プランになる
+  - 運営が配布したアカウントは AWS Organizations の配下にあるため、無料利用枠は組織全体で共有され、自分の分として使えない可能性がある
 
 ### 実装 の記録
 
